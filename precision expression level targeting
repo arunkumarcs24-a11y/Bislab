@@ -1,0 +1,184 @@
+import math
+import random
+import operator
+from typing import List, Tuple, Callable
+
+# ---------------------------------------------------------
+# 1. Gene Expression Programming (GEP) Core Implementation
+# ---------------------------------------------------------
+FUNCTIONS = {
+    '+': (operator.add, 2),
+    '-': (operator.sub, 2),
+    '*': (operator.mul, 2),
+    '/': (lambda a, b: a / b if abs(b) > 1e-6 else 1.0, 2),
+    's': (lambda a: math.sin(a), 1),
+    'e': (lambda a: math.exp(max(min(a, 10), -10)), 1),
+}
+
+# Terminals represent regulatory features (e.g., promoter strength, TF binding, GC content)
+TERMINALS = ['x0', 'x1', 'x2']
+HEAD_LENGTH = 6
+MAX_ARITY = 2
+TAIL_LENGTH = HEAD_LENGTH * (MAX_ARITY - 1) + 1
+CHROMOSOME_LENGTH = HEAD_LENGTH + TAIL_LENGTH
+
+
+def random_chromosome() -> List[str]:
+    func_keys = list(FUNCTIONS.keys())
+    head = [random.choice(func_keys + TERMINALS) for _ in range(HEAD_LENGTH)]
+    tail = [random.choice(TERMINALS) for _ in range(TAIL_LENGTH)]
+    return head + tail
+
+
+def evaluate_chromosome(chrom: List[str], features: List[float]) -> float:
+    """Decodes linear GEP chromosome via breadth-first expression tree traversal."""
+    # Determine active tree nodes (K-expression)
+    needed = 1
+    active_nodes = []
+    for symbol in chrom:
+        if needed == 0:
+            break
+        active_nodes.append(symbol)
+        needed -= 1
+        if symbol in FUNCTIONS:
+            needed += FUNCTIONS[symbol][1]
+
+    # Evaluate tree bottom-up
+    values = [0.0] * len(active_nodes)
+    child_ptr = len(active_nodes) - 1
+
+    for i in range(len(active_nodes) - 1, -1, -1):
+        sym = active_nodes[i]
+        if sym in TERMINALS:
+            idx = int(sym[1:])
+            values[i] = features[idx]
+        else:
+            func, arity = FUNCTIONS[sym]
+            if arity == 1:
+                arg1 = values[child_ptr]
+                child_ptr -= 1
+                values[i] = func(arg1)
+            else:
+                arg2 = values[child_ptr]
+                arg1 = values[child_ptr - 1]
+                child_ptr -= 2
+                values[i] = func(arg1, arg2)
+    return values[0]
+
+
+def mutate(chrom: List[str], rate: float = 0.1) -> List[str]:
+    func_keys = list(FUNCTIONS.keys())
+    new_chrom = chrom[:]
+    for i in range(CHROMOSOME_LENGTH):
+        if random.random() < rate:
+            if i < HEAD_LENGTH:
+                new_chrom[i] = random.choice(func_keys + TERMINALS)
+            else:
+                new_chrom[i] = random.choice(TERMINALS)
+    return new_chrom
+
+
+def crossover(p1: List[str], p2: List[str]) -> Tuple[List[str], List[str]]:
+    pt = random.randint(1, CHROMOSOME_LENGTH - 1)
+    return p1[:pt] + p2[pt:], p2[:pt] + p1[pt:]
+
+
+# ---------------------------------------------------------
+# 2. Train GEP Model on Regulatory Expression Data
+# ---------------------------------------------------------
+def true_regulatory_system(x: List[float]) -> float:
+    # Simulated biological expression response to 3 regulatory inputs
+    return 2.5 * x[0] + (x[1] * x[2]) - math.sin(x[0])
+
+
+def train_gep_expression_model(
+    dataset: List[Tuple[List[float], float]],
+    generations: int = 300,
+    pop_size: int = 120,
+) -> List[str]:
+    population = [random_chromosome() for _ in range(pop_size)]
+
+    def mse(chrom: List[str]) -> float:
+        err = sum((evaluate_chromosome(chrom, x) - y) ** 2 for x, y in dataset)
+        return err / len(dataset)
+
+    for gen in range(generations):
+        scored = sorted(population, key=mse)
+        if mse(scored[0]) < 1e-4:
+            break
+
+        # Elitism: keep top 10%
+        next_gen = scored[: pop_size // 10]
+
+        while len(next_gen) < pop_size:
+            # Tournament selection
+            p1 = min(random.sample(scored[: pop_size // 2], 3), key=mse)
+            p2 = min(random.sample(scored[: pop_size // 2], 3), key=mse)
+            c1, c2 = crossover(p1, p2)
+            next_gen.append(mutate(c1))
+            if len(next_gen) < pop_size:
+                next_gen.append(mutate(c2))
+
+        population = next_gen
+
+    return min(population, key=mse)
+
+
+# ---------------------------------------------------------
+# 3. Precision Expression Level Targeting (Inverse Design)
+# ---------------------------------------------------------
+def target_expression_level(
+    model_chrom: List[str],
+    target_level: float,
+    bounds: Tuple[float, float] = (0.0, 5.0),
+    steps: int = 2000,
+) -> Tuple[List[float], float]:
+    """Finds regulatory feature settings [x0, x1, x2] to hit target_level."""
+    best_x = [random.uniform(*bounds) for _ in TERMINALS]
+    best_pred = evaluate_chromosome(model_chrom, best_x)
+    best_err = abs(best_pred - target_level)
+
+    for step in range(steps):
+        # Simulated annealing / adaptive random walk
+        temp = max(0.01, 1.0 - step / steps)
+        candidate_x = [
+            min(bounds[1], max(bounds[0], val + random.gauss(0, temp)))
+            for val in best_x
+        ]
+        pred = evaluate_chromosome(model_chrom, candidate_x)
+        err = abs(pred - target_level)
+
+        if err < best_err:
+            best_x, best_pred, best_err = candidate_x, pred, err
+        if best_err < 1e-4:
+            break
+
+    return best_x, best_pred
+
+
+# ---------------------------------------------------------
+# Example Execution
+# ---------------------------------------------------------
+if __name__ == "__main__":
+    random.seed(42)
+
+    # Generate synthetic training data (regulatory inputs -> expression level)
+    training_data = []
+    for _ in range(50):
+        features = [random.uniform(0.0, 5.0) for _ in range(3)]
+        expr = true_regulatory_system(features)
+        training_data.append((features, expr))
+
+    # Step A: Evolve symbolic expression model
+    best_chrom = train_gep_expression_model(training_data)
+    print("Evolved GEP Chromosome:", "".join(best_chrom))
+
+    # Step B: Target a specific expression level (e.g., 12.50 TPM / fluorescence units)
+    desired_expression = 12.50
+    optimal_features, achieved_expression = target_expression_level(
+        best_chrom, target_level=desired_expression
+    )
+
+    print(f"Target Expression Level : {desired_expression:.4f}")
+    print(f"Achieved Expression     : {achieved_expression:.4f}")
+    print(f"Optimal Feature Inputs  : {[round(v, 4) for v in optimal_features]}")
