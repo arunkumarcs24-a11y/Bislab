@@ -1,0 +1,130 @@
+import numpy as np
+
+# ----------------------------------------------------
+# 1. Traffic Environment & Fitness Function Setup
+# ----------------------------------------------------
+class TrafficIntersection:
+    def __init__(self):
+        # Average vehicle arrival rates (cars per second) for 4 phases
+        self.arrival_rates = np.array([0.2, 0.15, 0.25, 0.1])
+        # Saturation flow rate (max cars discharging per second when green)
+        self.saturation_rate = 0.5
+        # Yellow / Lost time per phase change (in seconds)
+        self.lost_time = 4.0
+
+    def calculate_total_delay(self, green_times):
+        """
+        Fitness Function: Evaluates a candidate timing solution.
+        Calculates total delay using a simplified Webster-like delay model.
+        """
+        total_cycle = np.sum(green_times) + (4 * self.lost_time)
+        total_delay = 0.0
+
+        for i in range(len(green_times)):
+            g = green_times[i]
+            r = total_cycle - g # Red time for this phase
+            q = self.arrival_rates[i]
+            s = self.saturation_rate
+
+            # Constraint check to prevent division by zero or negative green times
+            if g <= 0 or (g * s) <= (total_cycle * q):
+                # Penalize highly unstable or invalid timing configurations
+                total_delay += 10000.0
+                continue
+
+            # Queue delay calculation: uniform delay component
+            delay = (total_cycle * (1 - g / total_cycle)**2) / (2 * (1 - q / s))
+            # Multiply by arrival rate to get total delay scaling
+            total_delay += delay * q
+
+        return total_delay
+
+# ----------------------------------------------------
+# 2. Particle Swarm Optimization Class
+# ----------------------------------------------------
+class TrafficPSO:
+    def __init__(self, num_particles, max_iter, traffic_env):
+        self.num_particles = num_particles
+        self.max_iter = max_iter
+        self.env = traffic_env
+        self.dim = 4  # 4 traffic phases
+
+        # Search space bounds for green times (seconds per phase)
+        self.min_green = 10.0
+        self.max_green = 60.0
+
+        # Hyperparameters
+        self.w = 0.7   # Inertia weight
+        self.c1 = 1.5  # Cognitive coefficient (personal best)
+        self.c2 = 1.5  # Social coefficient (global best)
+
+        # Initialize swarm matrices
+        self.X = np.random.uniform(self.min_green, self.max_green, (num_particles, self.dim))
+        self.V = np.random.uniform(-5, 5, (num_particles, self.dim))
+
+        # Track personal best positions and scores
+        self.P_best = np.copy(self.X)
+        self.P_best_scores = np.array([self.env.calculate_total_delay(p) for p in self.X])
+
+        # Track global best position and score
+        g_best_idx = np.argmin(self.P_best_scores)
+        self.G_best = np.copy(self.P_best[g_best_idx])
+        self.G_best_score = self.P_best_scores[g_best_idx]
+
+    def optimize(self):
+        for it in range(self.max_iter):
+            for i in range(self.num_particles):
+                # Random matrices for stochastic search acceleration
+                r1 = np.random.rand(self.dim)
+                r2 = np.random.rand(self.dim)
+
+                # Velocity Update Formula
+                self.V[i] = (self.w * self.V[i] +
+                             self.c1 * r1 * (self.P_best[i] - self.X[i]) +
+                             self.c2 * r2 * (self.G_best - self.X[i]))
+
+                # Position Update
+                self.X[i] += self.V[i]
+
+                # Boundary constraints (Clamping values inside valid ranges)
+                self.X[i] = np.clip(self.X[i], self.min_green, self.max_green)
+
+                # Evaluate new position
+                current_score = self.env.calculate_total_delay(self.X[i])
+
+                # Update Personal Best
+                if current_score < self.P_best_scores[i]:
+                    self.P_best_scores[i] = current_score
+                    self.P_best[i] = np.copy(self.X[i])
+
+                    # Update Global Best
+                    if current_score < self.G_best_score:
+                        self.G_best_score = current_score
+                        self.G_best = np.copy(self.X[i])
+
+            # Print convergence progress every 10 iterations
+            if (it + 1) % 10 == 0 or it == 0:
+                print(f"Iteration {it+1}/{self.max_iter} -> Current Best Penalty (Delay Value): {self.G_best_score:.4f}")
+
+        return self.G_best, self.G_best_score
+
+# ----------------------------------------------------
+# 3. Execution Execution
+# ----------------------------------------------------
+if __name__ == "__main__":
+    # Create the context and problem space
+    intersection = TrafficIntersection()
+
+    # Instantiate and run PSO
+    pso_solver = TrafficPSO(num_particles=30, max_iter=50, traffic_env=intersection)
+    best_timings, min_delay = pso_solver.optimize()
+
+    # Display optimized solution
+    print("\n" + "="*40)
+    print("OPTIMIZED TRAFFIC MANAGEMENT RESULTS")
+    print("="*40)
+    for phase, sec in enumerate(best_timings, 1):
+        print(f"Phase {phase} (Green Light Duration): {sec:.2f} seconds")
+    print(f"Total Intersection Cycle Time: {np.sum(best_timings) + (4 * intersection.lost_time):.2f} seconds")
+    print(f"Optimized System Delay Metric: {min_delay:.4f}")
+    print("="*40)
