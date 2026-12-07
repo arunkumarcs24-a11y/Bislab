@@ -1,0 +1,214 @@
+import math
+import numpy as np
+
+
+# 1. Problem Setup & Environment
+class PathPlanningEnv:
+
+  def __init__(self, start, goal, obstacles, bounds, robot_radius=0.5):
+    self.start = np.array(start, dtype=float)
+    self.goal = np.array(goal, dtype=float)
+    # Obstacles format: [(x, y, radius), ...]
+    self.obstacles = obstacles
+    self.bounds = bounds  # (min_x, max_x, min_y, max_y)
+    self.robot_radius = robot_radius
+
+  def segment_circle_collision(self, p1, p2, center, radius):
+    """Returns minimum distance from line segment p1-p2 to circle center."""
+    v = p2 - p1
+    w = center - p1
+    c1 = np.dot(w, v)
+    if c1 <= 0:
+      return np.linalg.norm(center - p1) - radius
+    c2 = np.dot(v, v)
+    if c2 <= c1:
+      return np.linalg.norm(center - p2) - radius
+    b = c1 / c2
+    pb = p1 + b * v
+    return np.linalg.norm(center - pb) - radius
+
+  def evaluate_path(self, waypoints):
+    """Cost function: path length + obstacle collision penalty + smoothness penalty."""
+    # Construct full path: start -> waypoints -> goal
+    path = np.vstack([self.start, waypoints, self.goal])
+
+    # 1. Path Length
+    diffs = np.diff(path, axis=0)
+    segment_lengths = np.linalg.norm(diffs, axis=1)
+    total_length = np.sum(segment_lengths)
+
+    # 2. Obstacle Penalty
+    obs_penalty = 0.0
+    safety_margin = 0.3
+    for i in range(len(path) - 1):
+      p1, p2 = path[i], path[i + 1]
+      for ox, oy, r in self.obstacles:
+        effective_r = r + self.robot_radius
+        clearance = self.segment_circle_collision(
+            p1, p2, np.array([ox, oy]), effective_r
+        )
+        if clearance < 0:
+          # Heavy penalty for direct collision
+          obs_penalty += 1000.0 + abs(clearance) * 500.0
+        elif clearance < safety_margin:
+          # Soft penalty for getting too close
+          obs_penalty += (safety_margin - clearance) ** 2 * 100.0
+
+    # 3. Smoothness Penalty (sum of turning angles)
+    smooth_penalty = 0.0
+    for i in range(len(diffs) - 1):
+      v1, v2 = diffs[i], diffs[i + 1]
+      norm1, norm2 = np.linalg.norm(v1), np.linalg.norm(v2)
+      if norm1 > 1e-6 and norm2 > 1e-6:
+        cos_theta = np.clip(np.dot(v1, v2) / (norm1 * norm2), -1.0, 1.0)
+        angle = np.arccos(cos_theta)
+        smooth_penalty += angle
+
+    return total_length + obs_penalty + 0.5 * smooth_penalty
+
+
+# 2. Cuckoo Search Optimizer
+class CuckooSearchPlanner:
+
+  def __init__(
+      self,
+      env,
+      num_waypoints=4,
+      num_nests=30,
+      pa=0.25,
+      alpha=0.5,
+      max_iter=300,
+  ):
+    self.env = env
+    self.num_waypoints = num_waypoints
+    self.dim = num_waypoints * 2  # (x, y) per waypoint
+    self.num_nests = num_nests
+    self.pa = pa  # Discovery probability
+    self.alpha = alpha  # Step size scaling factor
+    self.max_iter = max_iter
+
+    # Mantegna's algorithm constant for Levy flight (beta = 1.5)
+    self.beta = 1.5
+    num = math.gamma(1 + self.beta) * math.sin(math.pi * self.beta / 2)
+    den = (
+        math.gamma((1 + self.beta) / 2)
+        * self.beta
+        * (2 ** ((self.beta - 1) / 2))
+    )
+    self.sigma_u = (num / den) ** (1 / self.beta)
+
+  def levy_flight(self):
+    u = np.random.normal(0, self.sigma_u, size=self.dim)
+    v = np.random.normal(0, 1, size=self.dim)
+    step = u / (np.abs(v) ** (1 / self.beta))
+    return step
+
+  def clip_to_bounds(self, nest):
+    min_x, max_x, min_y, max_y = self.env.bounds
+    coords = nest.reshape(self.num_waypoints, 2)
+    coords[:, 0] = np.clip(coords[:, 0], min_x, max_x)
+    coords[:, 1] = np.clip(coords[:, 1], min_y, max_y)
+    return coords.flatten()
+
+  def initialize_nests(self):
+    min_x, max_x, min_y, max_y = self.env.bounds
+    nests = np.zeros((self.num_nests, self.dim))
+    for i in range(self.num_nests):
+      xs = np.random.uniform(min_x, max_x, self.num_waypoints)
+      ys = np.random.uniform(min_y, max_y, self.num_waypoints)
+      nests[i] = np.column_stack((xs, ys)).flatten()
+    return nests
+
+  def plan(self):
+    nests = self.initialize_nests()
+    fitness = np.array([
+        self.env.evaluate_path(n.reshape(self.num_waypoints, 2)) for n in nests
+    ])
+
+    best_idx = np.argmin(fitness)
+    best_nest = nests[best_idx].copy()
+    best_cost = fitness[best_idx]
+
+    for iteration in range(self.max_iter):
+      # 1. Generate new solutions via Levy flights
+      for i in range(self.num_nests):
+        step = self.levy_flight()
+        # Move towards best solution with Levy step
+        step_size = self.alpha * step * (nests[i] - best_nest)
+        new_nest = nests[i] + step_size
+        new_nest = self.clip_to_bounds(new_nest)
+
+        new_cost = self.env.evaluate_path(
+            new_nest.reshape(self.num_waypoints, 2)
+        )
+
+        # Pick a random nest j to compare against
+        j = np.random.randint(0, self.num_nests)
+        if new_cost < fitness[j]:
+          nests[j] = new_nest
+          fitness[j] = new_cost
+
+      # 2. Abandon a fraction (pa) of worse nests and build new ones
+      num_abandon = int(self.pa * self.num_nests)
+      worst_indices = np.argsort(fitness)[-num_abandon:]
+
+      for idx in worst_indices:
+        # Random walk biased by two randomly chosen nests
+        r1, r2 = np.random.choice(self.num_nests, 2, replace=False)
+        step_scale = np.random.rand()
+        new_nest = nests[idx] + step_scale * (nests[r1] - nests[r2])
+        new_nest = self.clip_to_bounds(new_nest)
+
+        nests[idx] = new_nest
+        fitness[idx] = self.env.evaluate_path(
+            new_nest.reshape(self.num_waypoints, 2)
+        )
+
+      # 3. Update global best
+      current_best_idx = np.argmin(fitness)
+      if fitness[current_best_idx] < best_cost:
+        best_cost = fitness[current_best_idx]
+        best_nest = nests[current_best_idx].copy()
+
+      if (iteration + 1) % 50 == 0:
+        print(f"Iter {iteration + 1:3d}/{self.max_iter} | Best Cost: {best_cost:.3f}")
+
+    best_waypoints = best_nest.reshape(self.num_waypoints, 2)
+    full_path = np.vstack([self.env.start, best_waypoints, self.env.goal])
+    return full_path, best_cost
+
+
+# 3. Example Usage
+if __name__ == "__main__":
+  np.random.seed(42)
+
+  start_pos = (0.0, 0.0)
+  goal_pos = (10.0, 10.0)
+  workspace_bounds = (-1.0, 11.0, -1.0, 11.0)
+
+  # Circular obstacles: (x, y, radius)
+  obstacles = [
+      (3.0, 3.0, 1.2),
+      (6.5, 4.0, 1.5),
+      (5.0, 7.5, 1.3),
+      (8.0, 8.0, 1.0),
+  ]
+
+  env = PathPlanningEnv(
+      start=start_pos,
+      goal=goal_pos,
+      obstacles=obstacles,
+      bounds=workspace_bounds,
+      robot_radius=0.4,
+  )
+
+  planner = CuckooSearchPlanner(
+      env=env, num_waypoints=4, num_nests=40, pa=0.25, alpha=0.5, max_iter=300
+  )
+
+  optimal_path, final_cost = planner.plan()
+
+  print("\nOptimal Path Coordinates (Start -> Waypoints -> Goal):")
+  for pt in optimal_path:
+    print(f"  ({pt[0]:.2f}, {pt[1]:.2f})")
+  print(f"Final Path Cost: {final_cost:.3f}")
