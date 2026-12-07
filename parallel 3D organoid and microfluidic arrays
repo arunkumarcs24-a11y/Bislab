@@ -1,0 +1,117 @@
+import torch
+import torch.nn.functional as F
+
+# Select GPU if available for massive array parallelism
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+class ParallelOrganoidArraySim:
+    """
+    Parallel 3D Cellular Automaton + PDE Diffusion solver for microfluidic organoid arrays.
+    Tensor Shape: (N_chambers, 1, Depth, Height, Width)
+    Cell States: 0 = Empty/ECM, 1 = Proliferating Cell, 2 = Necrotic Core, 3 = PDMS Wall
+    """
+    def __init__(self, n_chambers=16, grid_size=(32, 32, 32)):
+        self.N = n_chambers
+        self.D, self.H, self.W = grid_size
+
+        # 1. Initialize 3D grids for all microfluidic chambers in parallel
+        self.cells = torch.zeros((self.N, 1, self.D, self.H, self.W), dtype=torch.int8, device=device)
+        self.nutrients = torch.ones((self.N, 1, self.D, self.H, self.W), dtype=torch.float32, device=device)
+
+        # 2. Define Microfluidic Geometry (PDMS walls on top/bottom/sides, open perfusion channels)
+        self.cells[:, :, 0, :, :] = 3
+        self.cells[:, :, -1, :, :] = 3
+        self.cells[:, :, :, 0, :] = 3
+        self.cells[:, :, :, -1, :] = 3
+
+        # 3. Seed initial organoid spheroids in the center of each chamber
+        cz, cy, cx = self.D // 2, self.H // 2, self.W // 2
+        z, y, x = torch.meshgrid(
+            torch.arange(self.D, device=device),
+            torch.arange(self.H, device=device),
+            torch.arange(self.W, device=device),
+            indexing='ij'
+        )
+        # Vary initial seeding radius slightly across chambers to mimic experimental variance
+        radii = torch.linspace(2.5, 4.5, self.N, device=device).view(self.N, 1, 1, 1, 1)
+        dist = torch.sqrt((z - cz)**2 + (y - cy)**2 + (x - cx)**2).unsqueeze(0).unsqueeze(0)
+        self.cells[dist <= radii] = 1
+
+        # 4. Precompute 3D Checkerboard masks (Red/Black) to eliminate parallel race conditions
+        parity = (z + y + x) % 2
+        self.red_mask = (parity == 0).unsqueeze(0).unsqueeze(0)
+        self.black_mask = (parity == 1).unsqueeze(0).unsqueeze(0)
+
+        # 5. Precompute 3D 6-neighbor Laplacian & Moore kernels for GPU convolutions
+        self.diff_kernel = torch.zeros((1, 1, 3, 3, 3), dtype=torch.float32, device=device)
+        self.diff_kernel[0, 0, 1, 1, 1] = -6.0
+        for dz, dy, dx in [(-1,0,0),(1,0,0),(0,-1,0),(0,1,0),(0,0,-1),(0,0,1)]:
+            self.diff_kernel[0, 0, 1+dz, 1+dy, 1+dx] = 1.0
+
+        self.moore_kernel = torch.ones((1, 1, 3, 3, 3), dtype=torch.float32, device=device)
+        self.moore_kernel[0, 0, 1, 1, 1] = 0.0
+
+    def step_continuum_pde(self, substeps=15, diff_rate=0.12, consumption=0.015):
+        """Updates nutrient/oxygen gradients across all chambers simultaneously."""
+        wall_mask = (self.cells == 3)
+        live_cells = (self.cells == 1).float()
+
+        for _ in range(substeps):
+            # 3D Finite-Difference Diffusion
+            laplacian = F.conv3d(self.nutrients, self.diff_kernel, padding=1)
+            self.nutrients += diff_rate * laplacian
+
+            # Cellular metabolic consumption
+            self.nutrients -= consumption * live_cells
+            self.nutrients.clamp_(0.0, 1.0)
+
+            # Microfluidic Perfusion Boundary Conditions (Inlet at x=0, Outlet at x=-1)
+            # Simulate slightly different flow/concentration per row of chambers
+            inlet_conc = torch.linspace(0.6, 1.0, self.N, device=device).view(self.N, 1, 1, 1)
+            self.nutrients[:, :, 1:-1, 1:-1, 0] = inlet_conc
+            self.nutrients[wall_mask] = 0.0
+
+    def step_cellular_automaton(self):
+        """Updates discrete 3D cell states in parallel using checkerboard decomposition."""
+        # A. Necrosis check (if O2/nutrient drops below critical threshold in organoid core)
+        starved = (self.cells == 1) & (self.nutrients < 0.18)
+        self.cells[starved] = 2
+
+        # B. Proliferation check (two-phase Red-Black update prevents two cells dividing into the same voxel)
+        for phase_mask in [self.red_mask, self.black_mask]:
+            live_cells = (self.cells == 1).float()
+            # Count proliferating neighbors in 3D Moore neighborhood (26 neighbors)
+            neighbor_count = F.conv3d(live_cells, self.moore_kernel, padding=1)
+
+            # Empty ECM voxels adjacent to live cells with adequate nutrients can be populated
+            can_divide = (
+                phase_mask &
+                (self.cells == 0) &
+                (neighbor_count > 0) &
+                (self.nutrients > 0.35)
+            )
+
+            # Stochastic division probability weighted by local nutrient availability
+            prob = 0.08 * self.nutrients * (neighbor_count / 26.0)
+            rand_vals = torch.rand_like(self.nutrients)
+            self.cells[can_divide & (rand_vals < prob)] = 1
+
+    def run(self, steps=60):
+        print(f"Simulating {self.N} parallel 3D organoid chambers on {device}...")
+        for t in range(steps):
+            self.step_continuum_pde()
+            self.step_cellular_automaton()
+
+            if (t + 1) % 15 == 0:
+                live_counts = (self.cells == 1).sum(dim=(1, 2, 3, 4))
+                necrotic_counts = (self.cells == 2).sum(dim=(1, 2, 3, 4))
+                print(
+                    f"Step {t+1:02d} | "
+                    f"Chamber 0 (Low Flow): Live={live_counts[0].item():4d}, Necrotic={necrotic_counts[0].item():3d} | "
+                    f"Chamber {self.N-1} (High Flow): Live={live_counts[-1].item():4d}, Necrotic={necrotic_counts[-1].item():3d}"
+                )
+
+if __name__ == "__main__":
+    # Simulate 32 microfluidic chambers in parallel, each 32x32x32 voxels
+    sim = ParallelOrganoidArraySim(n_chambers=32, grid_size=(32, 32, 32))
+    sim.run(steps=60)
