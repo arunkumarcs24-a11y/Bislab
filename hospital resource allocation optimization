@@ -1,0 +1,102 @@
+import numpy as np
+
+# 1. Define Hospital Problem Parameters
+wards = ["ICU", "Emergency", "General Ward", "Surgery"]
+demand = np.array([18.0, 25.0, 40.0, 12.0])       # Required units per ward
+lower_bounds = np.array([5.0, 8.0, 10.0, 3.0])    # Minimum allowed per ward
+upper_bounds = np.array([20.0, 30.0, 50.0, 15.0]) # Maximum capacity per ward
+unit_cost = np.array([5.0, 4.0, 2.0, 6.0])        # Operational cost per unit
+shortage_penalty = np.array([50.0, 40.0, 8.0, 45.0]) # Penalty per unmet unit
+total_supply = 70.0                               # Total available units
+
+# 2. Objective Function (Minimize Cost + Shortage Penalty)
+def objective_function(allocation):
+    cost = np.sum(unit_cost * allocation)
+    shortage = np.maximum(0, demand - allocation)
+    penalty = np.sum(shortage_penalty * shortage)
+    return cost + penalty
+
+# 3. Repair Function (Enforce Bounds and Exact Total Supply)
+def repair_solution(x, lb, ub, target_sum):
+    x = np.clip(x, lb, ub)
+    for _ in range(100):
+        diff = target_sum - np.sum(x)
+        if abs(diff) < 1e-6:
+            break
+        if diff > 0:
+            # Distribute surplus to wards below upper bound
+            free_idx = np.where(x < ub - 1e-6)[0]
+            if len(free_idx) == 0:
+                break
+            room = ub[free_idx] - x[free_idx]
+            add = np.minimum(room, diff / len(free_idx))
+            x[free_idx] += add
+        else:
+            # Remove excess from wards above lower bound
+            free_idx = np.where(x > lb + 1e-6)[0]
+            if len(free_idx) == 0:
+                break
+            avail = x[free_idx] - lb[free_idx]
+            sub = np.minimum(avail, (-diff) / len(free_idx))
+            x[free_idx] -= sub
+    return x
+
+# 4. Grey Wolf Optimizer (GWO)
+def grey_wolf_optimizer(num_wolves=30, max_iter=150, seed=42):
+    rng = np.random.default_rng(seed)
+    dim = len(wards)
+
+    # Initialize pack with feasible solutions
+    positions = rng.uniform(lower_bounds, upper_bounds, size=(num_wolves, dim))
+    for i in range(num_wolves):
+        positions[i] = repair_solution(positions[i], lower_bounds, upper_bounds, total_supply)
+
+    alpha_pos, alpha_score = np.zeros(dim), float("inf")
+    beta_pos, beta_score = np.zeros(dim), float("inf")
+    delta_pos, delta_score = np.zeros(dim), float("inf")
+
+    for t in range(max_iter):
+        # Evaluate fitness and update Alpha, Beta, Delta leaders
+        for i in range(num_wolves):
+            fitness = objective_function(positions[i])
+            if fitness < alpha_score:
+                delta_score, delta_pos = beta_score, beta_pos.copy()
+                beta_score, beta_pos = alpha_score, alpha_pos.copy()
+                alpha_score, alpha_pos = fitness, positions[i].copy()
+            elif fitness < beta_score:
+                delta_score, delta_pos = beta_score, beta_pos.copy()
+                beta_score, beta_pos = fitness, positions[i].copy()
+            elif fitness < delta_score:
+                delta_score, delta_pos = fitness, positions[i].copy()
+
+        # Linearly decrease control parameter 'a' from 2 to 0
+        a = 2.0 - t * (2.0 / max_iter)
+
+        # Update wolf positions
+        for i in range(num_wolves):
+            r1, r2 = rng.random(dim), rng.random(dim)
+            A1, C1 = 2.0 * a * r1 - a, 2.0 * r2
+            X1 = alpha_pos - A1 * np.abs(C1 * alpha_pos - positions[i])
+
+            r1, r2 = rng.random(dim), rng.random(dim)
+            A2, C2 = 2.0 * a * r1 - a, 2.0 * r2
+            X2 = beta_pos - A2 * np.abs(C2 * beta_pos - positions[i])
+
+            r1, r2 = rng.random(dim), rng.random(dim)
+            A3, C3 = 2.0 * a * r1 - a, 2.0 * r2
+            X3 = delta_pos - A3 * np.abs(C3 * delta_pos - positions[i])
+
+            new_pos = (X1 + X2 + X3) / 3.0
+            positions[i] = repair_solution(new_pos, lower_bounds, upper_bounds, total_supply)
+
+    return alpha_pos, alpha_score
+
+# 5. Run and Display Results
+if __name__ == "__main__":
+    best_alloc, best_cost = grey_wolf_optimizer()
+    print(f"Minimum Objective Cost: {best_cost:.2f}")
+    print(f"Total Allocated: {np.sum(best_alloc):.2f} / {total_supply:.2f}\n")
+    print(f"{'Ward':<15} {'Demand':>8} {'Allocated':>10} {'Shortage':>10}")
+    print("-" * 46)
+    for w, d, alloc in zip(wards, demand, best_alloc):
+        print(f"{w:<15} {d:>8.2f} {alloc:>10.2f} {max(0.0, d - alloc):>10.2f}")
